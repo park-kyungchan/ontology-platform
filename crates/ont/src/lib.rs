@@ -97,15 +97,37 @@ thread_local! {
 /// The calling thread's previous bounds are restored even during unwinding.
 #[doc(hidden)]
 pub fn __with_snapshot_bounds<T>(page: usize, max: usize, f: impl FnOnce() -> T) -> T {
-    struct Restore(Option<(usize, usize)>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            TEST_SNAPSHOT_BOUNDS.with(|b| b.set(self.0));
-        }
-    }
-    let _restore =
-        Restore(TEST_SNAPSHOT_BOUNDS.with(|b| b.replace(Some((page.max(1), max.max(1))))));
+    let previous = TEST_SNAPSHOT_BOUNDS.with(|b| b.replace(Some((page.max(1), max.max(1)))));
+    let _restore = std::mem::DropGuard::new(previous, |previous| {
+        TEST_SNAPSHOT_BOUNDS.with(|b| b.set(previous));
+    });
     f()
+}
+#[cfg(test)]
+mod snapshot_bounds_seam {
+    use super::{__with_snapshot_bounds, Context};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::path::PathBuf;
+
+    fn bounds() -> (usize, usize) {
+        let ctx = Context::new(PathBuf::new(), 0);
+        (ctx.snapshot_page_size, ctx.snapshot_max_heads)
+    }
+
+    #[test]
+    fn previous_bounds_return_after_a_value_and_after_a_panic() {
+        assert_eq!(bounds(), (500, 100_000));
+        let inner = __with_snapshot_bounds(2, 3, || {
+            let unwound = catch_unwind(AssertUnwindSafe(|| {
+                __with_snapshot_bounds(5, 7, || -> () { panic!("inner closure fails") })
+            }));
+            assert!(unwound.is_err());
+            bounds()
+        });
+        assert_eq!(inner, (2, 3));
+        assert_eq!(__with_snapshot_bounds(0, 0, bounds), (1, 1));
+        assert_eq!(bounds(), (500, 100_000));
+    }
 }
 impl Context {
     pub fn new(store: PathBuf, now: u64) -> Self {
